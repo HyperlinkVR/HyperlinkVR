@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { usePlayerPresenceStore } from "../player/presence_store";
 import { useWorldLoadingStateStore } from "../stores/WorldLoadingStateStore";
 import { useNetSession } from "./NetSession";
+import { useNetLink } from "./net_link";
 import { get_dynamic_bodies, get_held_objects, is_body_pinned, owns_body } from "./ownership";
 import { get_pose_buffers } from "./pose_buffer";
 import { get_clock_offset, get_clock_rtt } from "./session_clock";
@@ -58,6 +59,8 @@ const Overlay = () => {
     const held_objects = get_held_objects();
     const rtt = get_clock_rtt();
     const poses = get_pose_buffers();
+    const link = useNetLink();
+    const ms = (value: number | null | undefined) => value == null ? "..." : `${value.toFixed(0)}ms`;
 
     return (
         <div className="absolute top-16 left-4 z-40 rounded bg-black/70 px-3 py-2 text-xs text-white font-mono pointer-events-none flex flex-col gap-0.5 max-w-sm">
@@ -69,10 +72,17 @@ const Overlay = () => {
                     <Row label="room">{room.key.world} / {room.key.instance}</Row>
                     <Row label="you">{room.self.username ?? "guest"} <span className="text-gray-400">{short(room.self.id)}</span></Row>
                     {resync_epoch > 0 && <Row label="resyncs">{resync_epoch}</Row>}
+                    {link.self && (
+                        <Row label="ping">
+                            {ms(link.self.rtt)}
+                            <span className="text-gray-400"> ±{ms(link.self.jitter)}</span>
+                            {link.self.backlog_bytes > 0 && <span className="text-gray-400">, {(link.self.backlog_bytes / 1024).toFixed(0)}KB queued</span>}
+                        </Row>
+                    )}
                     <Row label="transport">{room.capabilities.unreliable ? "reliable + unreliable" : "reliable only (websocket)"}</Row>
                     {!is_host && (
-                        <Row label="host rtt">
-                            {rtt === null ? "measuring..." : `${rtt.toFixed(0)}ms`}
+                        <Row label="via host">
+                            {rtt === null ? "measuring..." : `best ${rtt.toFixed(0)}ms`}
                             <span className="text-gray-400"> clock {get_clock_offset() >= 0 ? "+" : ""}{get_clock_offset().toFixed(0)}ms</span>
                         </Row>
                     )}
@@ -100,6 +110,7 @@ const Overlay = () => {
                             <div key={peer.id}>
                                 {peer.username ?? "Guest"}
                                 <span className="text-gray-400"> {short(peer.id)}</span>
+                                {link.peers.has(peer.id) && <span className="text-gray-400"> {ms(link.peers.get(peer.id))}</span>}
                                 {peer.id === host && <span className="text-amber-300"> host</span>}
                                 {self && <span className="text-sky-300"> you</span>}
                                 {/* a remote player's pose arrives once they've entered (play clicked) */}

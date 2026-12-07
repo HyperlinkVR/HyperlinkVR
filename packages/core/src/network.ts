@@ -56,6 +56,18 @@ export interface RoomCapabilities {
     max_payload_bytes?: number;
 }
 
+// how our own connection is doing
+export interface LinkStats {
+    // round trip to the server (smoothed), null until measured
+    rtt: number | null;
+    // how much the round trip swings between samples, null until measured
+    jitter: number | null;
+    // since anything last arrived
+    silent_ms: number;
+    // sent but still waiting to leave the socket
+    backlog_bytes: number;
+}
+
 export interface NetworkRoom {
     readonly key: RoomKey;
     readonly self: PeerInfo;
@@ -80,6 +92,13 @@ export interface NetworkRoom {
 
     // testing: drop the connection as a network blip would (no leave), so it gets resumed
     simulate_drop?(): void;
+
+    // for carriers that measure it
+    link?(): LinkStats;
+
+    // each peer's round trip to the server as they last reported it (includes self). replaced, not
+    // mutated, when it changes
+    peer_rtts?(): ReadonlyMap<PeerID, number>;
 }
 
 export interface NetworkEngine {

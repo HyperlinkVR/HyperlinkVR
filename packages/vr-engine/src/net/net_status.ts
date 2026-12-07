@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { useNetSession } from "./NetSession";
+import { useNetLink } from "./net_link";
 
 // an outage shows once it's lasted this long (a blip doesn't flash), and is at full severity by the
 // second (the server holds a dropped slot for 20s). both count from when the connection went dead,
@@ -15,7 +16,29 @@ const UNSTABLE_WINDOW_MS = 120_000;
 const UNSTABLE_CLEAR_MS = 20_000;
 const UNSTABLE_FADE_MS = 4000;
 
-export type NetStatusKey = "reconnecting" | "host_reconnecting" | "unstable";
+// latency: round trip plus double the jitter (swings show as stutter). fades in over the first range,
+// then severity climbs over the second
+const LATENCY_FADE_FROM = 120;
+const LATENCY_FROM = 150;
+const LATENCY_FULL = 400;
+
+// stalled: nothing heard for longer than a ping and its reply should take. shares the outage ramp, so it
+// hands over smoothly when the drop is declared
+const STALL_AFTER_MS = 1500;
+
+// upload backing up: shown once it's stayed over the floor this long (a big send is a one-off spike)
+const BACKLOG_FLOOR = 64 * 1024;
+const BACKLOG_FULL = 1024 * 1024;
+const BACKLOG_SUSTAIN_MS = 2000;
+
+export type NetStatusKey =
+    | "reconnecting"
+    | "host_reconnecting"
+    | "stalled"
+    | "latency"
+    | "host_latency"
+    | "congested"
+    | "unstable";
 
 export interface NetStatus {
     key: NetStatusKey;
@@ -27,6 +50,16 @@ export interface NetStatus {
 }
 
 const clamp01 = (value: number) => Math.min(1, Math.max(0, value));
+
+const outage_severity = (elapsed: number) => clamp01((elapsed - OUTAGE_SHOW_MS) / (OUTAGE_FULL_MS - OUTAGE_SHOW_MS));
+
+const latency_status = (key: NetStatusKey, label: string, rtt: number | null, jitter: number | null): NetStatus | null => {
+    if (rtt === null) return null;
+    const score = rtt + 2 * (jitter ?? 0);
+    const presence = clamp01((score - LATENCY_FADE_FROM) / (LATENCY_FROM - LATENCY_FADE_FROM));
+    if (presence <= 0) return null;
+    return { key, label, severity: clamp01((score - LATENCY_FROM) / (LATENCY_FULL - LATENCY_FROM)), presence };
+};
 
 // labelled (and backed) from here up
 export const NET_STATUS_LABEL_AT = 0.4;
@@ -49,7 +82,10 @@ export const net_status_style = ({ severity, presence }: NetStatus) => {
 // connection problems worth showing the player, in display order. each renderer picks its own icons
 export const useNetStatus = (): NetStatus[] => {
     const { room, host, reconnecting_since, dropped_since, drops } = useNetSession();
-    const host_since = room && host && room.self.id !== host ? dropped_since[host] ?? null : null;
+    // the host, if it isn't us
+    const remote_host = room && host && room.self.id !== host ? host : null;
+    const host_since = remote_host ? dropped_since[remote_host] ?? null : null;
+    const link = useNetLink(250);
 
     const now = performance.now();
 
@@ -78,10 +114,39 @@ export const useNetStatus = (): NetStatus[] => {
         if (since === null) continue;
         const elapsed = now - since;
         if (elapsed >= OUTAGE_SHOW_MS) {
-            statuses.push({ key, label, severity: clamp01((elapsed - OUTAGE_SHOW_MS) / (OUTAGE_FULL_MS - OUTAGE_SHOW_MS)), presence: 1 });
+            statuses.push({ key, label, severity: outage_severity(elapsed), presence: 1 });
         }
     }
-    // add latency / packet loss here
+
+    // when the upload went over the floor
+    const backlog_since = useRef<number | null>(null);
+    const backlog = link.self?.backlog_bytes ?? 0;
+    if (backlog < BACKLOG_FLOOR) backlog_since.current = null;
+    else backlog_since.current ??= now;
+
+    if (link.self && reconnecting_since === null) {
+        const { rtt, jitter, silent_ms } = link.self;
+        // a ping goes out every second, so a reply is due within a second plus the round trip
+        if (silent_ms > STALL_AFTER_MS + (rtt ?? 0)) {
+            statuses.push({ key: "stalled", label: "Connection stalled", severity: outage_severity(silent_ms), presence: 1 });
+        } else {
+            const latency = latency_status("latency", "High latency", rtt, jitter);
+            if (latency) statuses.push(latency);
+        }
+        if (remote_host && host_since === null) {
+            const host_latency = latency_status("host_latency", "Host high latency", link.peers.get(remote_host) ?? null, null);
+            if (host_latency) statuses.push(host_latency);
+        }
+        if (backlog_since.current !== null && now - backlog_since.current >= BACKLOG_SUSTAIN_MS) {
+            statuses.push({
+                key: "congested",
+                label: "Upload congested",
+                severity: clamp01((backlog - BACKLOG_FLOOR) / (BACKLOG_FULL - BACKLOG_FLOOR)),
+                presence: 1
+            });
+        }
+    }
+
     if (unstable) {
         const by_drops = clamp01((recent.length - 1) / (UNSTABLE_FULL_DROPS - 1));
         const settling = 1 - since_last_drop / UNSTABLE_CLEAR_MS;

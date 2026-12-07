@@ -40,7 +40,9 @@ export const parse_client_frame = (data: Uint8Array): ClientFrame | null => {
     }
 
     if (frame.t === "ping") {
-        return { t: "ping" };
+        const at = typeof frame.at === "number" && Number.isFinite(frame.at) ? frame.at : 0;
+        const rtt = typeof frame.rtt === "number" && Number.isFinite(frame.rtt) && frame.rtt >= 0 ? frame.rtt : null;
+        return { t: "ping", at, rtt };
     }
 
     if (

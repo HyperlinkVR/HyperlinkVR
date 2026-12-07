@@ -17,11 +17,16 @@ const LIVENESS_CHECK_MS = 1000;
 // how long a dropped peer's slot is held for it to resume
 const GRACE_MS = 20_000;
 
+// how often each room hears everyone's round trip
+const RTT_SHARE_MS = 2000;
+
 interface Peer {
     // null while the connection is down and the slot is held
     ws: WebSocket | null;
     info: PeerInfo;
     last_heard: number;
+    // as the peer last reported it
+    rtt: number | null;
     token: string;
     room_key: string;
     grace_timer: ReturnType<typeof setTimeout> | null;
@@ -184,7 +189,8 @@ const attach = (peer: Peer, ws: WebSocket) => {
         }
 
         if (frame.t === "ping") {
-            send(peer, { t: "pong" });
+            peer.rtt = frame.rtt;
+            send(peer, { t: "pong", at: frame.at });
             return;
         }
 
@@ -289,6 +295,7 @@ wss.on("connection", (ws, request) => {
         ws: null,
         info,
         last_heard: Date.now(),
+        rtt: null,
         token: randomBytes(24).toString("base64url"),
         room_key: key,
         grace_timer: null
@@ -326,7 +333,21 @@ const liveness = setInterval(() => {
     }
 }, LIVENESS_CHECK_MS);
 
-wss.on("close", () => clearInterval(liveness));
+const rtt_share = setInterval(() => {
+    for (const room of rooms.values()) {
+        if (room.peers.size < 2) continue;
+        const rtts: Record<PeerID, number> = {};
+        for (const peer of room.peers.values()) {
+            if (peer.ws && peer.rtt !== null) rtts[peer.info.id] = peer.rtt;
+        }
+        broadcast(room, { t: "rtts", rtts });
+    }
+}, RTT_SHARE_MS);
+
+wss.on("close", () => {
+    clearInterval(liveness);
+    clearInterval(rtt_share);
+});
 
 console.log(`Multiplayer server running on ws://localhost:${PORT}`);
 

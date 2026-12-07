@@ -1,4 +1,4 @@
-import { Activity, ServerOff, WifiOff } from "lucide-react";
+import { Activity, ArrowUpFromLine, Server, ServerOff, Timer, WifiLow, WifiOff } from "lucide-react";
 
 import type { NetStatusKey } from "../net/net_status";
 import { net_status_style, useNetStatus } from "../net/net_status";
@@ -6,6 +6,10 @@ import { net_status_style, useNetStatus } from "../net/net_status";
 const ICONS: Record<NetStatusKey, typeof WifiOff> = {
     reconnecting: WifiOff,
     host_reconnecting: ServerOff,
+    stalled: WifiLow,
+    latency: Timer,
+    host_latency: Server,
+    congested: ArrowUpFromLine,
     unstable: Activity
 };
 

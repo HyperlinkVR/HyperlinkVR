@@ -1,5 +1,5 @@
 import { Container, Text } from "@react-three/uikit";
-import { Activity, ServerOff, WifiOff } from "@react-three/uikit-lucide";
+import { Activity, ArrowUpFromLine, Server, ServerOff, Timer, WifiLow, WifiOff } from "@react-three/uikit-lucide";
 import type { ComponentType } from "react";
 import { useRef } from "react";
 import type { Group } from "three";
@@ -14,6 +14,10 @@ type UIKitIcon = ComponentType<{ width?: number; height?: number; color?: string
 const ICONS: Record<NetStatusKey, UIKitIcon> = {
     reconnecting: WifiOff,
     host_reconnecting: ServerOff,
+    stalled: WifiLow,
+    latency: Timer,
+    host_latency: Server,
+    congested: ArrowUpFromLine,
     unstable: Activity
 };
 

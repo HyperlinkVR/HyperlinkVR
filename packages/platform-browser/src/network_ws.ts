@@ -3,6 +3,7 @@ import type {
     ClientFrame,
     Delivery,
     IncomingMessage,
+    LinkStats,
     NetworkEngine,
     NetworkRoom,
     Payload,
@@ -34,6 +35,9 @@ const MAX_QUEUED = 512;
 // the socket looking open, and close() hangs waiting for the server's reply)
 const PING_MS = 1000;
 const SILENCE_MS = 3000;
+
+// round trips kept for smoothing
+const RTT_SAMPLES = 8;
 
 const packr = new Packr();
 const unpackr = new Unpackr();
@@ -73,6 +77,8 @@ class WSNetworkRoom implements NetworkRoom {
     #last_heard = performance.now();
     #liveness: ReturnType<typeof setInterval>;
     #last_tick = performance.now();
+    #rtt_samples: number[] = [];
+    #peer_rtts: ReadonlyMap<PeerID, number> = new Map();
     // the os says the network is gone: no need to wait out the silence
     readonly #on_offline = () => this.#lose();
 
@@ -108,7 +114,7 @@ class WSNetworkRoom implements NetworkRoom {
                 return;
             }
             try {
-                this.#ws.send(encode({ t: "ping" }));
+                this.#ws.send(encode({ t: "ping", at: now, rtt: this.#rtt() }));
             } catch {
                 this.#lose();
             }
@@ -194,6 +200,34 @@ class WSNetworkRoom implements NetworkRoom {
         this.#lose();
     }
 
+    link(): LinkStats {
+        const samples = this.#rtt_samples;
+        let jitter: number | null = null;
+        if (samples.length >= 2) {
+            let total = 0;
+            for (let i = 1; i < samples.length; i++) total += Math.abs(samples[i]! - samples[i - 1]!);
+            jitter = total / (samples.length - 1);
+        }
+        return {
+            rtt: this.#rtt(),
+            jitter,
+            silent_ms: performance.now() - this.#last_heard,
+            backlog_bytes: this.#reconnecting ? 0 : this.#ws.bufferedAmount
+        };
+    }
+
+    peer_rtts(): ReadonlyMap<PeerID, number> {
+        return this.#peer_rtts;
+    }
+
+    // median, so one slow pong doesn't move it
+    #rtt(): number | null {
+        if (this.#rtt_samples.length === 0) return null;
+        const sorted = [...this.#rtt_samples].sort((a, b) => a - b);
+        const mid = sorted.length >> 1;
+        return sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+    }
+
     #receive(data: ArrayBuffer) {
         if (this.#closed) {
             return;
@@ -220,6 +254,11 @@ class WSNetworkRoom implements NetworkRoom {
                 break;
             case "peer-left":
                 this.#peers.delete(frame.peer_id);
+                if (this.#peer_rtts.has(frame.peer_id)) {
+                    const rtts = new Map(this.#peer_rtts);
+                    rtts.delete(frame.peer_id);
+                    this.#peer_rtts = rtts;
+                }
                 this.#emit({ type: "peer-left", peer_id: frame.peer_id });
                 break;
             case "host-changed":
@@ -236,6 +275,14 @@ class WSNetworkRoom implements NetworkRoom {
                 this.#shutdown(frame.reason);
                 break;
             case "pong":
+                if (typeof frame.at === "number") {
+                    this.#rtt_samples.push(performance.now() - frame.at);
+                    if (this.#rtt_samples.length > RTT_SAMPLES) this.#rtt_samples.shift();
+                }
+                break;
+            case "rtts":
+                this.#peer_rtts = new Map(Object.entries(frame.rtts));
+                break;
             case "welcome":
             case "resumed":
                 // handshake frames, handled where the socket is opened

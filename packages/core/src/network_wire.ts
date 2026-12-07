@@ -4,8 +4,8 @@ import type { Delivery, Payload, PeerID, PeerInfo, RoomCloseReason, SendTarget }
 export type ClientFrame =
     | { t: "msg"; target: SendTarget; channel: string; delivery: Delivery; payload: Payload }
     | { t: "leave" }
-    // liveness: answered with a pong
-    | { t: "ping" };
+    // liveness, answered with a pong echoing `at`. rtt: our measured round trip, shared with the room
+    | { t: "ping"; at: number; rtt: number | null };
 
 // server -> client
 export type ServerFrame =
@@ -21,5 +21,7 @@ export type ServerFrame =
     | { t: "peer-left"; peer_id: PeerID }
     | { t: "host-changed"; host: PeerID }
     | { t: "msg"; from: PeerID; channel: string; delivery: Delivery; payload: Payload }
-    | { t: "pong" }
+    | { t: "pong"; at: number }
+    // every peer's reported round trip
+    | { t: "rtts"; rtts: Record<PeerID, number> }
     | { t: "closed"; reason: RoomCloseReason };
