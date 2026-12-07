@@ -50,6 +50,7 @@ import { clear_collider_collision_info, filter_contact_pair } from "../physics/c
 import { reset_authority } from "../net/authority";
 import { NetSessionProvider, useNetSession } from "../net/NetSession";
 import { NetSessionOverlay } from "../net/NetSessionOverlay";
+import { NetStatusDOM } from "../hud/NetStatusDOM";
 import { PhysicsSync } from "../net/PhysicsSync";
 import { PresenceSync } from "../net/PresenceSync";
 import { FlatAvatarHands, XRAvatarHand } from "../player/AvatarHand";
@@ -576,6 +577,7 @@ const EngineHostInternal = memo(
                                 >
                                     {mode === "vr" && <LogoOverlay />}
                                     <NetSessionOverlay />
+                                    {mode === "flat" && <NetStatusDOM />}
                                     {mode === "flat" && (
                                         <>
                                             <AutoHintGlyphs

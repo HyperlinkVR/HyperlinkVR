@@ -32,7 +32,7 @@ const useTick = (ms: number) => {
 const Overlay = () => {
     useTick(500);
 
-    const { room, peers, host, mode, world_mode, join_failed, ended } = useNetSession();
+    const { room, peers, host, mode, world_mode, join_failed, ended, reconnecting, reconnecting_peers, resync_epoch } = useNetSession();
     const world_ready = useWorldLoadingStateStore((s) => s.world_ready);
     const synced_with_host = useWorldLoadingStateStore((s) => s.synced_with_host);
     const spawned = usePlayerPresenceStore((s) => s.spawned);
@@ -42,6 +42,8 @@ const Overlay = () => {
 
     const status = ended
         ? `ended (${ended})`
+        : reconnecting
+            ? "reconnecting..."
         : world_mode === "solo"
             ? "solo world"
             : join_failed
@@ -58,7 +60,7 @@ const Overlay = () => {
     const poses = get_pose_buffers();
 
     return (
-        <div className="absolute top-10 left-4 z-40 rounded bg-black/70 px-3 py-2 text-xs text-white font-mono pointer-events-none flex flex-col gap-0.5 max-w-sm">
+        <div className="absolute top-16 left-4 z-40 rounded bg-black/70 px-3 py-2 text-xs text-white font-mono pointer-events-none flex flex-col gap-0.5 max-w-sm">
             <div className="font-semibold font-sans mb-1">Multiplayer</div>
 
             <Row label="status">{status}</Row>
@@ -66,6 +68,7 @@ const Overlay = () => {
                 <>
                     <Row label="room">{room.key.world} / {room.key.instance}</Row>
                     <Row label="you">{room.self.username ?? "guest"} <span className="text-gray-400">{short(room.self.id)}</span></Row>
+                    {resync_epoch > 0 && <Row label="resyncs">{resync_epoch}</Row>}
                     <Row label="transport">{room.capabilities.unreliable ? "reliable + unreliable" : "reliable only (websocket)"}</Row>
                     {!is_host && (
                         <Row label="host rtt">
@@ -100,7 +103,8 @@ const Overlay = () => {
                                 {peer.id === host && <span className="text-amber-300"> host</span>}
                                 {self && <span className="text-sky-300"> you</span>}
                                 {/* a remote player's pose arrives once they've entered (play clicked) */}
-                                {!self && (poses.has(peer.id)
+                                {reconnecting_peers.includes(peer.id) && <span className="text-orange-300"> reconnecting</span>}
+                                {!self && !reconnecting_peers.includes(peer.id) && (poses.has(peer.id)
                                     ? <span className="text-emerald-300"> in world</span>
                                     : <span className="text-gray-400"> not in yet</span>)}
                             </div>

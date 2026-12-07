@@ -1,3 +1,4 @@
+import type { NetworkRoom } from "@hyperlinkvr/core";
 import type { CreatedEngineObject, SeekConfig, Transform, TweenEasing, VFXStack, WorldEnvFull } from "@hyperlinkvr/vr-engine-schemas";
 import { adopt_assets, CreatedHUDElementSchema, EngineObjectDispatchSchema, serialise_assets, VFXStackSchema } from "@hyperlinkvr/vr-engine-schemas";
 import { useEffect, useRef } from "react";
@@ -5,7 +6,7 @@ import { Quaternion, Vector3 } from "three";
 
 import { is_animation_binding } from "../animation/AnimationSync";
 import type { AnimationPlaybackState } from "../animation/playback";
-import { clear_animations, get_animation_snapshot, restore_animation_state } from "../animation/playback";
+import { clear_animations, get_active_animations, get_animation_snapshot, restore_animation_state } from "../animation/playback";
 import { clear_active_seeks, get_active_seeks, set_active_seek } from "../animation/seek_registry";
 import { clear_active_tweens, get_active_tweens, set_active_tween } from "../animation/tween_registry";
 import { useWebSDKMessaging } from "../contexts/WebSDKMessagingContext";
@@ -23,7 +24,7 @@ import { apply_world_env, get_current_world_env } from "../world/world_env_regis
 import { COMMAND_CHANNEL, SNAPSHOT_CHANNEL, SNAPSHOT_REQUEST_CHANNEL, set_command_transport } from "./command_bus";
 import { useNetSession } from "./NetSession";
 import { clear_seats, get_seat_table, replace_seat_table } from "./seat_occupancy";
-import { get_grab_target, get_held_objects } from "./ownership";
+import { get_grab_target, get_held_objects, is_networked_object, owns_body } from "./ownership";
 import { set_world_pose } from "./PhysicsSync";
 import { local_to_session, session_now, session_to_local } from "./session_clock";
 import type { JournalEntry } from "./state_journal";
@@ -124,14 +125,33 @@ const build_snapshot = (): Snapshot => {
     };
 };
 
+// whether a snapshot object differs from ours. a networked body's pose belongs to whoever simulates it
+// (maybe us), so only its definition is compared
+const object_changed = (stored: CreatedEngineObject | undefined, incoming: CreatedEngineObject): boolean => {
+    if (!stored) {
+        return false;
+    }
+    const ours = serialise_assets(stored) as Record<string, unknown>;
+    const theirs = incoming as unknown as Record<string, unknown>;
+    if (is_networked_object(stored.id)) {
+        const { transform: _ours, ...ours_rest } = ours;
+        const { transform: _theirs, ...theirs_rest } = theirs;
+        return JSON.stringify(ours_rest) !== JSON.stringify(theirs_rest);
+    }
+    return JSON.stringify(ours) !== JSON.stringify(theirs);
+};
+
 export const CommandSync = () => {
-    const { room, mode } = useNetSession();
+    const { room, mode, resync_epoch } = useNetSession();
     const { apply_remote_command } = useWebSDKMessaging();
 
     const is_shared_client = mode === "shared" && !!room && room.self.id !== room.host();
 
     const phase = useRef<Phase>("live");
     const buffered = useRef<unknown[]>([]);
+    // the room we've fully loaded a snapshot for: pulling again for it is a soft resync
+    const hydrated_room = useRef<NetworkRoom | null>(null);
+    const soft_resync = useRef(false);
 
     useEffect(() => {
         if (!room) {
@@ -170,19 +190,34 @@ export const CommandSync = () => {
             }
         };
 
-        const hydrate = async (snapshot: Snapshot) => {
+        // soft: a resync after a reconnect. the world stays up and only what differs is applied
+        const hydrate = async (snapshot: Snapshot, soft: boolean) => {
+            const store = useEngineObjectStore.getState();
+            const existing = new Set([...Object.keys(store.objects), ...store.pending.map((object) => object.id)]);
+
             // before the objects mount, so anything that starts with them (an autoplaying sound) knows
             // how long ago that was
             for (const [id, created_at] of snapshot.created_at ?? []) {
-                mark_object_joined_late(id, created_at);
+                if (!existing.has(id)) mark_object_joined_late(id, created_at);
             }
 
-            const { enqueue_object } = useEngineObjectStore.getState();
+            const incoming = new Set<string>();
             for (const object of snapshot.objects) {
                 // readopt: url strings → AssetRefs
                 const { id, ...dispatch } = object as CreatedEngineObject;
-                const adopted = adopt_assets(EngineObjectDispatchSchema, dispatch);
-                enqueue_object({ id, ...adopted } as CreatedEngineObject);
+                incoming.add(id);
+                const adopted = { id, ...adopt_assets(EngineObjectDispatchSchema, dispatch) } as CreatedEngineObject;
+                if (!existing.has(id)) {
+                    store.enqueue_object(adopted);
+                } else if (soft && object_changed(store.objects[id], object)) {
+                    store.add_object(adopted);
+                }
+            }
+            // gone on the host while we were away
+            for (const id of existing) {
+                if (!incoming.has(id)) {
+                    apply_remote_command({ action: "HVRSDK_DESTROY_ENGINE_OBJECT", object_id: id });
+                }
             }
 
             // HUD: adopt the CreatedHUDElement part per element, re-attaching engine-local
@@ -208,20 +243,36 @@ export const CommandSync = () => {
             await wait_for_all_objects_ready();
             if (disposed) return;
 
+            const running = new Set([...get_active_animations()].map((animation) => animation.id));
+            const kept = new Set<string>();
             for (const { id, animation, state } of snapshot.animations ?? []) {
-                apply_remote_command({ action: "HVRSDK_CREATE_ANIMATION", id, animation });
+                kept.add(id);
+                if (!running.has(id)) {
+                    apply_remote_command({ action: "HVRSDK_CREATE_ANIMATION", id, animation });
+                }
                 restore_animation_state(id, { ...state, epoch: session_to_local(state.epoch) });
+            }
+            for (const id of running) {
+                if (!kept.has(id)) {
+                    apply_remote_command({ action: "HVRSDK_DESTROY_ANIMATION", animation_id: id });
+                }
             }
 
             const position = new Vector3();
             const quaternion = new Quaternion();
             for (const [id, px, py, pz, qx, qy, qz, qw] of snapshot.held ?? []) {
+                // one we're holding is ours, not the host's
+                if (soft && owns_body(id)) continue;
                 const target = get_grab_target(id);
                 if (target) {
                     set_world_pose(target, position.set(px, py, pz), quaternion.set(qx, qy, qz, qw));
                 }
             }
 
+            if (soft) {
+                clear_active_tweens();
+                clear_active_seeks();
+            }
             for (const tween of snapshot.tweens ?? []) {
                 set_active_tween({
                     id: tween.id,
@@ -260,6 +311,8 @@ export const CommandSync = () => {
                 apply(payload);
             }
 
+            hydrated_room.current = room;
+
             if (snapshot.world_ready) {
                 const loading = useWorldLoadingStateStore.getState();
                 loading.set_world_ready(true);
@@ -293,7 +346,7 @@ export const CommandSync = () => {
                 apply(payload);
             } else if (message.channel === SNAPSHOT_CHANNEL) {
                 phase.current = "hydrating";
-                void hydrate(JSON.parse(message.payload as string) as Snapshot);
+                void hydrate(JSON.parse(message.payload as string) as Snapshot, soft_resync.current);
             }
         });
 
@@ -306,7 +359,7 @@ export const CommandSync = () => {
         };
     }, [room, apply_remote_command]);
 
-    // wipe anything we have and request a snapshot from the host when we join a shared world
+    // wipe and pull a snapshot on joining, and again after a reconnect
     useEffect(() => {
         if (!is_shared_client || !room) {
             phase.current = "live";
@@ -315,6 +368,14 @@ export const CommandSync = () => {
         }
         phase.current = "awaiting";
         buffered.current = [];
+
+        // after a reconnect: keep the world up, the snapshot is applied as a diff
+        soft_resync.current = hydrated_room.current === room;
+        if (soft_resync.current) {
+            room.send("host", SNAPSHOT_REQUEST_CHANNEL, "", "reliable");
+            return;
+        }
+
         useEngineObjectStore.getState().clear_all_objects();
         useHUDStore.getState().reset(undefined);
         useVFXStore.getState().clear();
@@ -326,7 +387,7 @@ export const CommandSync = () => {
         clear_object_created();
         useWorldLoadingStateStore.getState().reset_for_new_document();
         room.send("host", SNAPSHOT_REQUEST_CHANNEL, "", "reliable");
-    }, [is_shared_client, room]);
+    }, [is_shared_client, room, resync_epoch]);
 
     return null;
 };

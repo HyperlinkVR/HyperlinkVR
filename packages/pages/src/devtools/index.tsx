@@ -108,11 +108,14 @@ const ToolSettingSwitch = ({
 
 const NetworkTools = () => {
     const [mode] = useSetting("devtools_network_mode");
+    const [drop_seq, setDropSeq] = useSetting("devtools_drop_connection_seq");
 
     return (
         <>
             <FlatSettingWidget setting_key="devtools_network_mode" />
             <ToolSettingSwitch label="Show multiplayer overlay" setting_key="devtools_show_net_overlay" />
+            {/* tests reconnects: drops the socket without leaving (websocket mode only) */}
+            <ToolButton label="Drop connection" on_click={() => setDropSeq(drop_seq + 1)} />
 
             {/* simulated conditions only apply to the local carrier, not a real socket */}
             {mode === "local" && (

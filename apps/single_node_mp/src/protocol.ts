@@ -39,6 +39,10 @@ export const parse_client_frame = (data: Uint8Array): ClientFrame | null => {
         return { t: "leave" };
     }
 
+    if (frame.t === "ping") {
+        return { t: "ping" };
+    }
+
     if (
         frame.t === "msg" &&
         is_target(frame.target) &&

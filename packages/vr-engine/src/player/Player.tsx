@@ -16,6 +16,7 @@ import { Gadgets } from "../gadgets";
 import { BodyHUD } from "../hud/BodyHUD";
 import { FlatHUD } from "../hud/FlatHUD";
 import { HeadHUD } from "../hud/HeadHUD";
+import { NetStatusVR } from "../hud/NetStatusIndicators";
 import { OriginHUD } from "../hud/OriginHUD";
 import { FlatHandsPublisher } from "../input/impl/flat/hands";
 import { FlatLocomotion } from "../input/impl/flat/locomotion";
@@ -493,6 +494,7 @@ export const Player = ({ ref = null, can_move = true }: { ref?: React.Ref<Group>
                             </XROrigin>
                             <BodyHUD />
                             <HeadHUD />
+                            <NetStatusVR />
                             <XRSystemInput />
                             {can_move && !seated && <XRLocomotion origin={origin_ref} />}
                         </>

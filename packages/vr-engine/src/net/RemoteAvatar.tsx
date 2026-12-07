@@ -20,6 +20,7 @@ import { HEAD_MODEL_URL } from "../player/AvatarHead";
 import { pose_torso, torso_scale_for_height, TORSO_MODEL_URL } from "../player/AvatarTorso";
 import { Layer, LayerGroup } from "../render";
 import type { SampledHand, SampledPose } from "./pose_buffer";
+import { useNetSession } from "./NetSession";
 import { get_pose_buffer, make_sampled_pose } from "./pose_buffer";
 import type { Appearance } from "./presence_protocol";
 
@@ -228,7 +229,7 @@ const RemoteHand = ({ handedness, hand, peer_id }: { handedness: "left" | "right
     );
 };
 
-const NameTag = ({ pose, name }: { pose: SampledPose; name: string }) => {
+const NameTag = ({ pose, name, reconnecting }: { pose: SampledPose; name: string; reconnecting: boolean }) => {
     const ref = useRef<Group>(null);
 
     useFrame(() => {
@@ -243,8 +244,9 @@ const NameTag = ({ pose, name }: { pose: SampledPose; name: string }) => {
     return (
         <group ref={ref}>
             <Billboard>
-                <Text fontSize={0.07} color="white" outlineWidth={0.004} outlineColor="black" anchorY="bottom">
-                    {name}
+                <Text fontSize={0.07} color={reconnecting ? "#9ca3af" : "white"} outlineWidth={0.004} outlineColor="black" anchorY="bottom">
+                    {/* their connection dropped: the avatar is frozen until they're back */}
+                    {reconnecting ? `${name} (reconnecting…)` : name}
                 </Text>
             </Billboard>
         </group>
@@ -252,6 +254,7 @@ const NameTag = ({ pose, name }: { pose: SampledPose; name: string }) => {
 };
 
 export const RemoteAvatar = ({ peer, appearance }: { peer: PeerInfo; appearance: Appearance }) => {
+    const reconnecting = useNetSession().reconnecting_peers.includes(peer.id);
     const pose = useMemo(make_sampled_pose, []);
     const root_ref = useRef<Group>(null);
     const live = useRef(false);
@@ -275,7 +278,7 @@ export const RemoteAvatar = ({ peer, appearance }: { peer: PeerInfo; appearance:
                 <RemoteTorso pose={pose} height_cm={appearance.height_cm} peer_id={peer.id} />
                 <RemoteHand handedness="left" hand={pose.left} peer_id={peer.id} />
                 <RemoteHand handedness="right" hand={pose.right} peer_id={peer.id} />
-                <NameTag pose={pose} name={peer.display_name ?? peer.username ?? "Guest"} />
+                <NameTag pose={pose} name={peer.display_name ?? peer.username ?? "Guest"} reconnecting={reconnecting} />
             </LayerGroup>
         </StaticAvatarProvider>
     );

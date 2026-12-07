@@ -3,13 +3,23 @@ import type { Delivery, Payload, PeerID, PeerInfo, RoomCloseReason, SendTarget }
 // client -> server
 export type ClientFrame =
     | { t: "msg"; target: SendTarget; channel: string; delivery: Delivery; payload: Payload }
-    | { t: "leave" };
+    | { t: "leave" }
+    // liveness: answered with a pong
+    | { t: "ping" };
 
 // server -> client
 export type ServerFrame =
-    | { t: "welcome"; self: PeerInfo; peers: PeerInfo[]; host: PeerID }
+    // token: secret for resuming this slot after a dropped connection, within grace_ms
+    | { t: "welcome"; self: PeerInfo; peers: PeerInfo[]; host: PeerID; token: string; grace_ms: number }
+    // reply to a resume: the room as it is now
+    | { t: "resumed"; peers: PeerInfo[]; host: PeerID }
+    // a peer's connection dropped; its slot is held for the grace window. silent_ms: how long it had
+    // already been quiet
+    | { t: "peer-dropped"; peer_id: PeerID; silent_ms: number }
+    | { t: "peer-resumed"; peer_id: PeerID }
     | { t: "peer-joined"; peer: PeerInfo }
     | { t: "peer-left"; peer_id: PeerID }
     | { t: "host-changed"; host: PeerID }
     | { t: "msg"; from: PeerID; channel: string; delivery: Delivery; payload: Payload }
+    | { t: "pong" }
     | { t: "closed"; reason: RoomCloseReason };

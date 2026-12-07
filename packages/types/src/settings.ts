@@ -663,6 +663,12 @@ export const settings_def = build_settings({
         }
     },
 
+    // bumped by the devtools "drop connection" button; the engine drops its room connection on change
+    devtools_drop_connection_seq: {
+        default_value: 0,
+        local_only: true
+    },
+
     devtools_show_net_overlay: {
         default_value: false,
         local_only: true,

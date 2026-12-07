@@ -24,6 +24,17 @@ export interface WSNetworkOptions {
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 
+// resume attempts back off up to this, until the server's grace window runs out
+const RESUME_BACKOFF_MS = [250, 500, 1000, 2000];
+
+// reliable sends queued while the connection is down, flushed on resume
+const MAX_QUEUED = 512;
+
+// liveness: ping this often; this much silence means the connection is dead (a lost network can leave
+// the socket looking open, and close() hangs waiting for the server's reply)
+const PING_MS = 1000;
+const SILENCE_MS = 3000;
+
 const packr = new Packr();
 const unpackr = new Unpackr();
 
@@ -49,10 +60,21 @@ class WSNetworkRoom implements NetworkRoom {
     // TODO: when webtransit impl'd, enable unreliable delivery
     readonly capabilities: RoomCapabilities = { unreliable: false };
 
-    readonly #ws: WebSocket;
+    #ws: WebSocket;
+    readonly #url: string;
+    readonly #token: string;
+    readonly #grace_ms: number;
     readonly #peers = new Map<PeerID, PeerInfo>();
     #host: PeerID;
     #closed = false;
+    #leaving = false;
+    #reconnecting = false;
+    #queued: Uint8Array[] = [];
+    #last_heard = performance.now();
+    #liveness: ReturnType<typeof setInterval>;
+    #last_tick = performance.now();
+    // the os says the network is gone: no need to wait out the silence
+    readonly #on_offline = () => this.#lose();
 
     readonly #message_handlers = new Set<(message: IncomingMessage) => void>();
     readonly #event_handlers = new Set<(event: RoomEvent) => void>();
@@ -60,9 +82,12 @@ class WSNetworkRoom implements NetworkRoom {
     // messages can arrive before the caller attaches a handler, so buffer them until the first handler is attached
     #inbound_buffer: IncomingMessage[] | null = [];
 
-    constructor(key: RoomKey, ws: WebSocket, welcome: Extract<ServerFrame, { t: "welcome" }>) {
+    constructor(key: RoomKey, url: string, ws: WebSocket, welcome: Extract<ServerFrame, { t: "welcome" }>) {
         this.key = key;
+        this.#url = url;
         this.#ws = ws;
+        this.#token = welcome.token;
+        this.#grace_ms = welcome.grace_ms;
         this.self = welcome.self;
         this.#host = welcome.host;
         for (const peer of welcome.peers) {
@@ -70,9 +95,31 @@ class WSNetworkRoom implements NetworkRoom {
         }
 
         // take the socket over from the engine's join() handshake
+        this.#bind(ws);
+
+        this.#liveness = setInterval(() => {
+            const now = performance.now();
+            // the page stalled (a long load, a throttled tab), so the silence is ours: start it over
+            if (now - this.#last_tick > PING_MS * 2) this.#last_heard = now;
+            this.#last_tick = now;
+            if (this.#closed || this.#reconnecting) return;
+            if (now - this.#last_heard > SILENCE_MS) {
+                this.#lose();
+                return;
+            }
+            try {
+                this.#ws.send(encode({ t: "ping" }));
+            } catch {
+                this.#lose();
+            }
+        }, PING_MS);
+        globalThis.addEventListener?.("offline", this.#on_offline);
+    }
+
+    #bind(ws: WebSocket) {
         ws.onmessage = (event) => this.#receive(event.data as ArrayBuffer);
-        ws.onclose = () => this.#on_socket_gone();
-        ws.onerror = () => this.#on_socket_gone();
+        ws.onclose = () => this.#on_socket_gone(ws);
+        ws.onerror = () => this.#on_socket_gone(ws);
     }
 
     peers(): PeerInfo[] {
@@ -94,7 +141,15 @@ class WSNetworkRoom implements NetworkRoom {
             return;
         }
 
-        this.#ws.send(encode({ t: "msg", target, channel, delivery, payload }));
+        const frame = encode({ t: "msg", target, channel, delivery, payload });
+        if (this.#reconnecting) {
+            // reliable waits for the resume, unreliable is just dropped
+            if (delivery === "reliable" && this.#queued.length < MAX_QUEUED) {
+                this.#queued.push(frame);
+            }
+            return;
+        }
+        this.#ws.send(frame);
     }
 
     on_message(handler: (message: IncomingMessage) => void): () => void {
@@ -125,6 +180,7 @@ class WSNetworkRoom implements NetworkRoom {
         if (this.#closed) {
             return;
         }
+        this.#leaving = true;
         try {
             this.#ws.send(encode({ t: "leave" }));
         } catch {
@@ -132,6 +188,10 @@ class WSNetworkRoom implements NetworkRoom {
         }
         this.#ws.close();
         this.#shutdown("left");
+    }
+
+    simulate_drop(): void {
+        this.#lose();
     }
 
     #receive(data: ArrayBuffer) {
@@ -143,6 +203,7 @@ class WSNetworkRoom implements NetworkRoom {
         if (!frame) {
             return;
         }
+        this.#last_heard = performance.now();
 
         switch (frame.t) {
             case "msg":
@@ -165,11 +226,19 @@ class WSNetworkRoom implements NetworkRoom {
                 this.#host = frame.host;
                 this.#emit({ type: "host-changed", host: frame.host });
                 break;
+            case "peer-dropped":
+                this.#emit({ type: "peer-dropped", peer_id: frame.peer_id, silent_ms: frame.silent_ms ?? 0 });
+                break;
+            case "peer-resumed":
+                this.#emit({ type: "peer-resumed", peer_id: frame.peer_id });
+                break;
             case "closed":
                 this.#shutdown(frame.reason);
                 break;
+            case "pong":
             case "welcome":
-                // ignore
+            case "resumed":
+                // handshake frames, handled where the socket is opened
                 break;
         }
     }
@@ -202,9 +271,115 @@ class WSNetworkRoom implements NetworkRoom {
         }
     }
 
-    #on_socket_gone() {
-        // TODO: reconnect logic
+    #on_socket_gone(ws: WebSocket) {
+        if (ws !== this.#ws) {
+            return;
+        }
+        this.#lose();
+    }
+
+    // the connection is gone (closed, or gone silent): abandon the socket without waiting for close()
+    // to finish, and resume
+    #lose() {
+        if (this.#closed || this.#leaving || this.#reconnecting) {
+            return;
+        }
+        const dead = this.#ws;
+        dead.onmessage = null;
+        dead.onclose = null;
+        dead.onerror = null;
+        try {
+            dead.close();
+        } catch {
+            // already gone
+        }
+        // the server holds our slot for the grace window: resume it rather than leave
+        this.#reconnecting = true;
+        this.#emit({ type: "reconnecting", silent_ms: performance.now() - this.#last_heard });
+        void this.#resume(performance.now() + this.#grace_ms);
+    }
+
+    async #resume(deadline: number) {
+        for (let attempt = 0; !this.#closed && performance.now() < deadline; attempt++) {
+            const result = await this.#try_resume();
+            if (result === "rejected") {
+                break;
+            }
+            if (this.#closed) {
+                result?.close();
+                return;
+            }
+            if (result) {
+                return;
+            }
+            const wait = RESUME_BACKOFF_MS[Math.min(attempt, RESUME_BACKOFF_MS.length - 1)]!;
+            await new Promise((resolve) => setTimeout(resolve, wait));
+        }
         this.#shutdown("connection-lost");
+    }
+
+    // one attempt: resolves the adopted socket, "rejected" if the slot is gone, null to retry
+    #try_resume(): Promise<WebSocket | "rejected" | null> {
+        return new Promise((resolve) => {
+            const url = new URL(this.#url);
+            url.searchParams.set("resume", this.#token);
+            const ws = new WebSocket(url);
+            ws.binaryType = "arraybuffer";
+
+            ws.onmessage = (event) => {
+                const frame = parse_server_frame(new Uint8Array(event.data as ArrayBuffer));
+                if (frame?.t === "resumed") {
+                    // left while this attempt was in flight
+                    if (this.#closed) {
+                        ws.onclose = null;
+                        ws.close();
+                        resolve(null);
+                        return;
+                    }
+                    this.#adopt(ws, frame);
+                    resolve(ws);
+                } else if (frame?.t === "closed") {
+                    ws.onclose = null;
+                    ws.close();
+                    resolve("rejected");
+                }
+            };
+            ws.onclose = () => resolve(null);
+            ws.onerror = () => resolve(null);
+        });
+    }
+
+    #adopt(ws: WebSocket, resumed: Extract<ServerFrame, { t: "resumed" }>) {
+        this.#ws = ws;
+        this.#bind(ws);
+        this.#reconnecting = false;
+        this.#last_heard = performance.now();
+
+        // catch up on who came and went while we were away
+        const now = new Map(resumed.peers.map((peer) => [peer.id, peer]));
+        for (const id of [...this.#peers.keys()]) {
+            if (!now.has(id)) {
+                this.#peers.delete(id);
+                this.#emit({ type: "peer-left", peer_id: id });
+            }
+        }
+        for (const [id, peer] of now) {
+            if (!this.#peers.has(id)) {
+                this.#peers.set(id, peer);
+                this.#emit({ type: "peer-joined", peer });
+            }
+        }
+        if (resumed.host !== this.#host) {
+            this.#host = resumed.host;
+            this.#emit({ type: "host-changed", host: resumed.host });
+        }
+
+        const queued = this.#queued;
+        this.#queued = [];
+        for (const frame of queued) {
+            ws.send(frame);
+        }
+        this.#emit({ type: "reconnected" });
     }
 
     #shutdown(reason: RoomCloseReason) {
@@ -212,6 +387,8 @@ class WSNetworkRoom implements NetworkRoom {
             return;
         }
         this.#closed = true;
+        clearInterval(this.#liveness);
+        globalThis.removeEventListener?.("offline", this.#on_offline);
         this.#emit({ type: "closed", reason });
         this.#message_handlers.clear();
         this.#event_handlers.clear();
@@ -266,7 +443,7 @@ export class WSNetworkEngine implements NetworkEngine {
                 }
                 if (frame.t === "welcome") {
                     cleanup();
-                    resolve(new WSNetworkRoom(key, ws, frame));
+                    resolve(new WSNetworkRoom(key, this.#url, ws, frame));
                 } else if (frame.t === "closed") {
                     cleanup();
                     ws.close();

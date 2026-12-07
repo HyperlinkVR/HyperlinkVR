@@ -41,6 +41,13 @@ export type RoomEvent =
     | { type: "peer-joined"; peer: PeerInfo }
     | { type: "peer-left"; peer_id: PeerID }
     | { type: "host-changed"; host: PeerID }
+    // another peer's connection dropped / came back (its slot is held meanwhile)
+    // silent_ms: how long the connection had been dead before the drop was noticed
+    | { type: "peer-dropped"; peer_id: PeerID; silent_ms: number }
+    | { type: "peer-resumed"; peer_id: PeerID }
+    // our own connection dropped and is being resumed / was resumed
+    | { type: "reconnecting"; silent_ms: number }
+    | { type: "reconnected" }
     | { type: "closed"; reason: RoomCloseReason };
 
 export interface RoomCapabilities {
@@ -70,6 +77,9 @@ export interface NetworkRoom {
     on_event(handler: (event: RoomEvent) => void): () => void;
 
     leave(): void;
+
+    // testing: drop the connection as a network blip would (no leave), so it gets resumed
+    simulate_drop?(): void;
 }
 
 export interface NetworkEngine {

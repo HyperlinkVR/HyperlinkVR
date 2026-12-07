@@ -83,7 +83,7 @@ type OwnershipMessage =
     | { type: "table"; owners: [string, PeerID | null, boolean, boolean?][] };
 
 export const PhysicsSync = () => {
-    const { room, mode } = useNetSession();
+    const { room, mode, resync_epoch } = useNetSession();
     const { on_action } = useWebSDKMessaging();
     const shared = mode === "shared" && !!room;
     const is_host = shared && room.self.id === room.host();
@@ -247,6 +247,14 @@ export const PhysicsSync = () => {
             clear_body_buffers();
         };
     }, [shared, room, is_host]);
+
+    // after a reconnect, ask the host for the ownership table again (updates may have been lost)
+    useEffect(() => {
+        if (resync_epoch === 0 || !shared || !room || is_host) {
+            return;
+        }
+        room.send("host", OWNERSHIP_CHANNEL, JSON.stringify({ type: "ready" } satisfies OwnershipMessage), "reliable");
+    }, [resync_epoch, shared, room, is_host]);
 
     // the sdk pins an object's physics to a player. ownership is host-authored like everything
     // else shared: a client's (inert) page asking is refused, and solo has nobody to pin to
